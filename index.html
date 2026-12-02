@@ -1640,8 +1640,6 @@
         <div id="vlModalLiveBox" class="info-box ok hidden">
           <div id="vlModalLiveTxt" style="font-weight:700;">Mic Active — Try saying "Next" or "Repeat" now!</div>
         </div>
-          <input id="chkWakeWord" type="checkbox" checked />
-        </label>
 
         <!-- 2-Step Optional Calibration (Releases mic immediately after) -->
         <div class="stack-sm" style="padding:13px;border-radius:15px;background:var(--bg);border:1px solid var(--border-hi);">
@@ -1857,11 +1855,20 @@
     const STORAGE_KEY = 'dictatemate_pro_v2';
 
     const VOICE_AGENTS = [
-      { id: 'aarav',  name: 'Aarav',  role: 'Clear Indian Male',  pitch: 0.78, rateOffset: 0.98, gender: 'male',   slot: 0 },
-      { id: 'ananya', name: 'Ananya', role: 'Warm Indian Female', pitch: 1.08, rateOffset: 1.00, gender: 'female', slot: 1 },
-      { id: 'kabir',  name: 'Kabir',  role: 'Slow Deep Teacher',  pitch: 0.68, rateOffset: 0.84, gender: 'male',   slot: 2 },
-      { id: 'diya',   name: 'Diya',   role: 'Crisp & Bright',     pitch: 1.28, rateOffset: 1.06, gender: 'female', slot: 3 }
+      { id: 'aarav',  name: 'Aarav',  role: 'Clear Indian Male',  malePitch: 0.96, fallbackPitch: 0.72, rateOffset: 0.98, gender: 'male',   slot: 0 },
+      { id: 'ananya', name: 'Ananya', role: 'Warm Indian Female', malePitch: 1.05, fallbackPitch: 1.05, rateOffset: 1.00, gender: 'female', slot: 1 },
+      { id: 'kabir',  name: 'Kabir',  role: 'Slow Deep Teacher',  malePitch: 0.84, fallbackPitch: 0.62, rateOffset: 0.85, gender: 'male',   slot: 2 },
+      { id: 'diya',   name: 'Diya',   role: 'Crisp & Bright',     malePitch: 1.22, fallbackPitch: 1.22, rateOffset: 1.06, gender: 'female', slot: 3 }
     ];
+
+    // Never end a dictation phrase on these dangling words (prevents "the" -> "थे" in en-IN TTS & feels natural)
+    const DANGLING_END_WORDS = new Set([
+      'the', 'a', 'an', 'of', 'to', 'in', 'on', 'at', 'for', 'with', 'by', 'from', 'into', 'onto', 'upon',
+      'as', 'and', 'or', 'but', 'nor', 'so', 'yet', 'that', 'this', 'these', 'those', 'my', 'our', 'your',
+      'his', 'her', 'its', 'their', 'is', 'are', 'was', 'were', 'be', 'been', 'has', 'have', 'had',
+      'will', 'would', 'shall', 'should', 'can', 'could', 'may', 'might', 'must', 'between', 'among',
+      'under', 'over', 'through', 'about', 'against', 'during', 'without', 'within'
+    ]);
 
     const CALIBRATION_SENTENCES = [
       'The bright yellow sun rises every morning and gives warm light to plants and animals.',
@@ -1925,6 +1932,7 @@
       allVoices: [],
       indianVoices: [],
       agentVoiceMap: {},
+      agentHasTrueGender: {},
       brokenVoiceURIs: new Set(),
       verifiedVoiceURI: '',
 
@@ -2167,14 +2175,28 @@
           else if (chunk.isNewParagraph) t = `Next paragraph. ${t}`;
         }
       }
+      // Edge-case safeguard: if a standalone "the" ever ends an utterance, prevent en-IN from reading it as Hindi "थे"
+      t = t.replace(/\bthe\s*$/i, 'thuh');
       return t.replace(/\s+/g, ' ').trim();
     }
 
     // ==================== 2. 4 INDIAN ENGLISH VOICE AGENTS + ANDROID FALLBACK ====================
     function isIndianVoice(v) {
       const lg = (v.lang || '').toLowerCase().replace('_', '-');
-      const nm = (v.name || '').toLowerCase();
-      return lg === 'en-in' || lg.startsWith('en-in-') || /\b(india|indian|neerja|prabhat|rishi|heera|veena|ravi|aditi|kajal|sangeeta)\b/.test(nm);
+      const sig = ((v.name || '') + ' ' + (v.voiceURI || '')).toLowerCase();
+      return lg === 'en-in' || lg.startsWith('en-in-') || /\b(india|indian|neerja|prabhat|rishi|heera|veena|ravi|aditi|kajal|sangeeta|en-in-x-)\b/.test(sig);
+    }
+
+    function detectVoiceGender(v) {
+      const sig = ((v.name || '') + ' ' + (v.voiceURI || '')).toLowerCase();
+      // Android Google TTS en-IN exact codes: ene & cxx are Male; end, enc, ahp are Female
+      if (/(en-in-x-ene|en-in-x-cxx|in-x-ene|in-x-cxx|\bmale\b|prabhat|rishi|ravi|madhur|hemant|arjun|daniel|george|alex|david|mark|aaron|guy|ryan|thomas)/.test(sig) && !/\bfemale\b/.test(sig)) {
+        return 'male';
+      }
+      if (/(en-in-x-end|en-in-x-enc|en-in-x-ahp|in-x-end|in-x-enc|in-x-ahp|\bfemale\b|neerja|heera|veena|aditi|kajal|sangeeta|swara|kalpana|samantha|zira|hazel|karen|moira|aria|sonia|libby)/.test(sig)) {
+        return 'female';
+      }
+      return 'unknown';
     }
 
     function getVoiceFlag(v) {
@@ -2239,35 +2261,79 @@
       const workingLocalIndian = workingIndian.filter(v => v.localService && !/network/i.test(v.name || ''));
       const workingAllLocal = app.allVoices.filter(v => notBroken(v) && v.localService && !/network/i.test(v.name || ''));
 
-      const sourcePool = workingLocalIndian.length
-        ? workingLocalIndian
-        : (workingIndian.length ? workingIndian : (workingAllLocal.length ? workingAllLocal : app.allVoices.filter(notBroken)));
+      // Prefer local Indian voices, but include all working Indian voices if male voice is only in the wider en-IN list
+      const indianPool = workingLocalIndian.length ? workingLocalIndian : workingIndian;
+      const fallbackPool = indianPool.length ? indianPool : (workingAllLocal.length ? workingAllLocal : app.allVoices.filter(notBroken));
 
-      const verifiedVoice = app.verifiedVoiceURI
-        ? app.allVoices.find(v => v.voiceURI === app.verifiedVoiceURI && notBroken(v))
-        : null;
-
-      const maleHints = /male|prabhat|rishi|ravi|daniel|george|alex|david|mark|aaron|guy/i;
-      const femaleHints = /female|neerja|heera|veena|aditi|kajal|sangeeta|samantha|zira|hazel|karen|moira|aria/i;
-      const males = sourcePool.filter(v => maleHints.test(v.name) && !femaleHints.test(v.name));
-      const females = sourcePool.filter(v => femaleHints.test(v.name));
+      // Separate genuine Male and Female voices (checking both name and Android voiceURI)
+      const indianMales = workingIndian.filter(v => detectVoiceGender(v) === 'male');
+      const indianFemales = workingIndian.filter(v => detectVoiceGender(v) === 'female');
+      const anyLocalMales = workingAllLocal.filter(v => detectVoiceGender(v) === 'male');
 
       const used = new Set();
-      app.agentVoiceMap = {};
+      const nextMap = {};
+      const nextTrueGender = {};
+
       VOICE_AGENTS.forEach((ag, idx) => {
+        // Keep existing locked voice if still valid so onvoiceschanged never flips voice mid-dictation
+        const prev = app.agentVoiceMap[ag.id];
+        if (prev && notBroken(prev) && app.allVoices.some(v => v.voiceURI === prev.voiceURI)) {
+          nextMap[ag.id] = prev;
+          nextTrueGender[ag.id] = detectVoiceGender(prev) === ag.gender;
+          used.add(prev.voiceURI);
+          return;
+        }
+
         let chosen = null;
-        const pref = ag.gender === 'male' ? males : females;
-        chosen = pref.find(v => !used.has(v.voiceURI)) || sourcePool.find(v => !used.has(v.voiceURI));
-        if (!chosen) chosen = verifiedVoice || sourcePool[idx % Math.max(1, sourcePool.length)] || null;
+        let trueGender = false;
+
+        if (ag.gender === 'male') {
+          // 1. Try local Indian Male voice first (en-in-x-ene-local, en-in-x-cxx-local, Rishi, Prabhat, Ravi)
+          const localInMales = indianMales.filter(v => v.localService && !/network/i.test(v.name || ''));
+          chosen = localInMales.find(v => !used.has(v.voiceURI)) || localInMales[0]
+                || indianMales.find(v => !used.has(v.voiceURI)) || indianMales[0];
+          if (chosen) {
+            trueGender = true;
+          } else if (anyLocalMales.length) {
+            // 2. If phone has zero Indian Male voices, prefer a local UK/Commonwealth Male over a female voice
+            const ukMale = anyLocalMales.find(v => (v.lang || '').toLowerCase().startsWith('en-gb') && !used.has(v.voiceURI));
+            chosen = ukMale || anyLocalMales.find(v => !used.has(v.voiceURI)) || anyLocalMales[0];
+            trueGender = !!chosen;
+          }
+        } else {
+          // Female Indian agent
+          const localInFemales = indianFemales.filter(v => v.localService && !/network/i.test(v.name || ''));
+          chosen = localInFemales.find(v => !used.has(v.voiceURI)) || localInFemales[0]
+                || indianFemales.find(v => !used.has(v.voiceURI)) || indianFemales[0];
+          if (chosen) trueGender = true;
+        }
+
+        if (!chosen) {
+          chosen = fallbackPool.find(v => !used.has(v.voiceURI)) || fallbackPool[idx % Math.max(1, fallbackPool.length)] || null;
+          trueGender = chosen ? (detectVoiceGender(chosen) === ag.gender) : false;
+        }
+
         if (chosen) {
           used.add(chosen.voiceURI);
-          app.agentVoiceMap[ag.id] = chosen;
+          nextMap[ag.id] = chosen;
+          nextTrueGender[ag.id] = trueGender;
         }
       });
+
+      app.agentVoiceMap = nextMap;
+      app.agentHasTrueGender = nextTrueGender;
     }
 
     function getActiveAgent() {
       return VOICE_AGENTS.find(a => a.id === app.settings.agentId) || VOICE_AGENTS[0];
+    }
+
+    function getAgentPitch(agent, voice) {
+      const g = voice ? detectVoiceGender(voice) : 'unknown';
+      if (agent.gender === 'male') {
+        return g === 'male' ? agent.malePitch : agent.fallbackPitch;
+      }
+      return agent.malePitch;
     }
 
     function resolveVoiceForAgent(agent) {
@@ -2278,10 +2344,6 @@
       }
       const mapped = app.agentVoiceMap[agent.id];
       if (mapped && !app.brokenVoiceURIs.has(mapped.voiceURI)) return mapped;
-      if (app.verifiedVoiceURI) {
-        const ver = app.allVoices.find(v => v.voiceURI === app.verifiedVoiceURI && !app.brokenVoiceURIs.has(v.voiceURI));
-        if (ver) return ver;
-      }
       return app.indianVoices.find(v => !app.brokenVoiceURIs.has(v.voiceURI))
         || app.allVoices.find(v => !app.brokenVoiceURIs.has(v.voiceURI))
         || null;
@@ -2289,12 +2351,16 @@
 
     function renderVoiceAgentsUI() {
       const banner = $('voiceEngineBanner');
-      if (app.indianVoices.length > 0) {
+      const hasIndianMale = app.indianVoices.some(v => detectVoiceGender(v) === 'male');
+      if (app.indianVoices.length > 0 && hasIndianMale) {
         banner.className = 'info-box ok';
-        banner.textContent = `🇮🇳 Indian English Active (${app.indianVoices.length} en-IN voice${app.indianVoices.length > 1 ? 's' : ''} detected) — Distinct pitch & rate tuned for all 4 agents.`;
+        banner.textContent = `🇮🇳 Indian English Active (${app.indianVoices.length} en-IN voices incl. Male & Female) — Voices are locked so they never switch mid-dictation.`;
+      } else if (app.indianVoices.length > 0) {
+        banner.className = 'info-box ok';
+        banner.innerHTML = `🇮🇳 Indian English Active (${app.indianVoices.length} voice). <strong>Want deeper Indian Male voices?</strong> In Android Settings → Text-to-speech → Gear icon → Install voice data → English (India) → download Voice II / V, then tap Refresh.`;
       } else {
         banner.className = 'info-box warn';
-        banner.innerHTML = '<strong>Indian English voice pack not detected in Chrome.</strong> Your phone currently exposes US/Default English voices. Go to <strong>Android Settings → Text-to-speech output → Language → English (India)</strong>, then tap <strong>Refresh Voices</strong>.';
+        banner.innerHTML = '<strong>Indian English voice pack not detected in Chrome.</strong> Go to <strong>Android Settings → Text-to-speech output → Language → English (India)</strong>, then tap <strong>Refresh Voices</strong>.';
       }
 
       const grid = $('agentGrid');
@@ -2302,6 +2368,7 @@
       VOICE_AGENTS.forEach(ag => {
         const isAct = app.settings.agentId === ag.id;
         const v = resolveVoiceForAgent(ag);
+        const effPitch = getAgentPitch(ag, v);
         const card = document.createElement('div');
         card.className = 'agent-card' + (isAct ? ' active' : '');
         card.style.cursor = 'pointer';
@@ -2334,11 +2401,12 @@
 
         const role = document.createElement('div');
         role.className = 'agent-role';
-        role.textContent = ag.role;
+        const shortV = v ? v.name.replace(/Google\s+/i, '').slice(0, 22) : 'Default en-IN';
+        role.textContent = `${ag.role} • ${shortV}`;
 
         const meta = document.createElement('div');
         meta.className = 'agent-meta';
-        meta.textContent = `Pitch ${ag.pitch.toFixed(2)} • Speed ${ag.rateOffset.toFixed(2)}x`;
+        meta.textContent = `Pitch ${effPitch.toFixed(2)} • Speed ${ag.rateOffset.toFixed(2)}x`;
 
         card.appendChild(top);
         card.appendChild(role);
@@ -2639,14 +2707,38 @@
             buf.push(w);
             const rem = words.length - 1 - i;
 
-            if (/[.?!;:]$/.test(w)) flush(i + 1);
-            else if (/[,—–]$/.test(w) && buf.length >= min) flush(i + 1);
-            else if (buf.length >= max) {
-              if (rem === 1) buf.push(words[++i]);
+            if (/[.?!;:]$/.test(w)) {
               flush(i + 1);
+            } else if (/[,—–]$/.test(w) && buf.length >= min) {
+              flush(i + 1);
+            } else if (buf.length >= max) {
+              if (rem === 1) {
+                buf.push(words[++i]);
+                flush(i + 1);
+              } else {
+                // Prevent ending a phrase on dangling words like "the", "a", "of", "to", "in"
+                let moved = 0;
+                while (buf.length > min && moved < 2) {
+                  const lastClean = buf[buf.length - 1].toLowerCase().replace(/[^a-z]/g, '');
+                  if (DANGLING_END_WORDS.has(lastClean)) {
+                    buf.pop();
+                    i--;
+                    moved++;
+                  } else {
+                    break;
+                  }
+                }
+                // If still ending on a dangling word and next word exists, pull 1 word in so "the" is paired with its noun
+                const tailClean = buf[buf.length - 1].toLowerCase().replace(/[^a-z]/g, '');
+                if (DANGLING_END_WORDS.has(tailClean) && i + 1 < words.length) {
+                  buf.push(words[++i]);
+                }
+                flush(i + 1);
+              }
             } else if (buf.length >= max - 1 && rem >= 2) {
               const nxt = words[i + 1].toLowerCase().replace(/[^a-z]/g, '');
-              if (['and', 'but', 'because', 'which', 'while', 'when', 'where', 'that', 'then'].includes(nxt)) {
+              const curClean = w.toLowerCase().replace(/[^a-z]/g, '');
+              if (!DANGLING_END_WORDS.has(curClean) && ['and', 'but', 'because', 'which', 'while', 'when', 'where', 'that', 'then'].includes(nxt)) {
                 flush(i + 1);
               }
             }
@@ -3222,8 +3314,8 @@
 
     /**
      * Speaks text with the chosen Indian English Voice Agent.
-     * Automatically detects silent/broken Android voices, blacklists them, and retries cleanly
-     * with the verified working Indian voice (or default en-IN engine) preserving agent pitch/rate.
+     * Locked-Voice Design: Never falsely blacklists or drops to the default Android voice
+     * when Android Chrome skips firing `onstart` on short phrases.
      */
     function speakText(text, baseRate, token, agentOverride = null, attempt = 0) {
       return new Promise(resolve => {
@@ -3231,14 +3323,15 @@
           resolve(); return;
         }
         const agent = agentOverride || getActiveAgent();
+        const voice = resolveVoiceForAgent(agent);
         const rate = clamp(baseRate * (agent.rateOffset || 1), 0.55, 1.45);
-        const pitch = clamp(agent.pitch || 1.0, 0.55, 1.55);
-        const voice = attempt >= 2 ? null : resolveVoiceForAgent(agent);
+        const pitch = clamp(getAgentPitch(agent, voice), 0.55, 1.55);
 
         let finished = false;
         let started = false;
         let startGuard = null;
         let maxGuard = null;
+        const spokenAt = Date.now();
 
         updateVoiceStripState();
 
@@ -3258,23 +3351,25 @@
           resolve();
         };
 
-        const retryWithFallback = () => {
+        const retrySameOrFallback = (markBroken = false) => {
           if (finished || token !== app.sessionToken) { done(); return; }
           finished = true;
           cleanup();
-          if (voice && voice.voiceURI) {
+          if (markBroken && voice && voice.voiceURI) {
             app.brokenVoiceURIs.add(voice.voiceURI);
+            delete app.agentVoiceMap[agent.id];
             assignAgentVoices();
+            renderVoiceAgentsUI();
           }
           cancelSpeech();
           setTimeout(() => {
             if (token !== app.sessionToken) { resolve(); return; }
-            if (attempt < 2) {
+            if (attempt < 1) {
               speakText(text, baseRate, token, agent, attempt + 1).then(resolve);
             } else {
               resolve();
             }
-          }, 120);
+          }, 150);
         };
 
         try {
@@ -3291,13 +3386,19 @@
           };
 
           u.onend = () => {
-            if (!started && attempt < 2 && voice) { retryWithFallback(); return; }
+            // Only treat as a silent broken voice if it died instantly (< 80ms) on a real sentence without starting
+            const elapsed = Date.now() - spokenAt;
+            if (!started && elapsed < 80 && text.length > 6 && attempt < 1 && voice) {
+              retrySameOrFallback(true);
+              return;
+            }
             done();
           };
 
           u.onerror = (ev) => {
-            if (ev && ev.error === 'canceled') { done(); return; }
-            if (attempt < 2) retryWithFallback();
+            const errType = ev && ev.error ? ev.error : '';
+            if (errType === 'canceled' || errType === 'interrupted') { done(); return; }
+            if (attempt < 1) retrySameOrFallback(errType === 'voice-unavailable' || errType === 'language-unavailable');
             else done();
           };
 
@@ -3309,15 +3410,15 @@
             try { if (window.speechSynthesis.paused) window.speechSynthesis.resume(); } catch (e) {}
           }, 450);
 
-          // If voice never fires onstart within 1.8s, blacklist silent Android voice & fallback
+          // Generous 4.5s guard only if Chrome engine completely refused to start or queue speech
           startGuard = setTimeout(() => {
-            if (!started && !finished && token === app.sessionToken && !window.speechSynthesis.speaking) {
-              retryWithFallback();
+            if (!started && !finished && token === app.sessionToken && !window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+              retrySameOrFallback(false);
             }
-          }, 1800);
+          }, 4500);
 
           const words = text.split(/\s+/).length;
-          const maxMs = Math.max(4800, Math.max((text.length * 145) / rate, (words * 680) / rate) + 4200);
+          const maxMs = Math.max(5200, Math.max((text.length * 145) / rate, (words * 680) / rate) + 4500);
           maxGuard = setTimeout(() => {
             if (!finished && token === app.sessionToken) { cancelSpeech(); done(); }
           }, maxMs);
@@ -3689,45 +3790,6 @@
 
     function isTtsBusy() {
       return app.mode === 'speaking' || app.mode === 'spelling';
-    }
-
-    async function manualSpellCurrent() {
-      if (!app.chunks.length) { showToast('Load an assignment first!', 'warn'); return; }
-      ensureAudioCtx();
-      const wasPlaying = isPlaying();
-      const chunk = app.chunks[app.currentIndex];
-      const words = chunk.hardWords.length
-        ? chunk.hardWords
-        : chunk.text.split(/\s+/).map(w => w.replace(/[^a-zA-Z]/g, '')).filter(w => w.length >= 2);
-      if (!words.length) { showToast('No words to spell here.', 'info'); return; }
-
-      app.sessionToken++;
-      const tok = app.sessionToken;
-      clearTimers();
-      cancelSpeech();
-      app.mode = 'spelling';
-      $('btnAdd3s').classList.add('hidden');
-      if (wasPlaying) startKeepAlive();
-      updateStatusUI();
-      drawDocHighlights();
-      updateOledText();
-      updateVoiceStripState();
-
-      await sleep(70);
-      if (tok !== app.sessionToken) return;
-      await spellWordList(words, tok);
-      if (tok !== app.sessionToken) return;
-
-      if (wasPlaying) startCountdown(chunk, tok);
-      else { app.mode = 'paused'; updateStatusUI(); drawDocHighlights(); updateOledText(); updateVoiceStripState(); }
-    }
-
-    // ==================== 11. ANDROID-SAFE VOICE LOCK (ZERO DUAL-MIC CONFLICT) ====================
-    function releaseCalibrationMic() {
-      try { if (app.calMicStream) app.calMicStream.getTracks().forEach(t => t.stop()); } catch (e) {}
-      try { if (app.calMicCtx) app.calMicCtx.close(); } catch (e) {}
-      app.calMicStream = null;
-      app.calMicCtx = null;
     }
 
     async function runVoiceLockStep(step) {
